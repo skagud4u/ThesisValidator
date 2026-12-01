@@ -9,6 +9,9 @@ import pdfplumber
 import pymupdf
 from openpyxl.styles import PatternFill, Font, Alignment
 
+SUPPORTED_EXTENSIONS = (".pdf", ".doc", ".docx", ".hwp", ".hwpx")
+
+
 class ThesisValidator:
     def __init__(self, target_dir="./Sample", output_excel="검수결과_리포트.xlsx"):
         self.target_dir = target_dir
@@ -94,6 +97,69 @@ $items | ConvertTo-Json -Compress
                     os.remove(tmp_png)
                 except OSError:
                     pass
+
+    def _convert_to_pdf(self, file_path):
+        """MS Word(.doc/.docx) 또는 아래한글(.hwp/.hwpx) 파일을 임시 PDF로 변환"""
+        abs_src = os.path.abspath(file_path)
+        ext = os.path.splitext(abs_src)[1].lower()
+        fd, tmp_pdf = tempfile.mkstemp(suffix=".pdf")
+        os.close(fd)
+        abs_dst = os.path.abspath(tmp_pdf)
+
+        if ext in (".doc", ".docx"):
+            ps_script = f"""
+$word = $null
+$doc = $null
+try {{
+    $word = New-Object -ComObject Word.Application
+    $word.Visible = $false
+    $word.DisplayAlerts = 0
+    $doc = $word.Documents.Open("{abs_src}", $false, $true)
+    $doc.SaveAs2("{abs_dst}", 17)
+}} finally {{
+    if ($doc -ne $null) {{ try {{ $doc.Close($false) }} catch {{}} }}
+    if ($word -ne $null) {{ try {{ $word.Quit() }} catch {{}} }}
+}}
+"""
+        elif ext in (".hwp", ".hwpx"):
+            ps_script = f"""
+$hwp = $null
+try {{
+    $hwp = New-Object -ComObject HWPFrame.HwpObject
+    try {{ $hwp.XHwpWindows.Item(0).Visible = $true }} catch {{}}
+    try {{ $hwp.SetMessageBoxMode(0x00010000) }} catch {{}}
+    $hwp.Open("{abs_src}", "", "forceopen:true")
+    $hwp.SaveAs("{abs_dst}", "PDF", "")
+}} finally {{
+    if ($hwp -ne $null) {{ try {{ $hwp.Quit() }} catch {{}} }}
+}}
+"""
+        else:
+            raise ValueError(f"지원하지 않는 파일 형식입니다: {ext}")
+
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=120
+            )
+        except subprocess.TimeoutExpired:
+            if os.path.exists(abs_dst):
+                try:
+                    os.remove(abs_dst)
+                except OSError:
+                    pass
+            raise RuntimeError(f"{ext} → PDF 변환 시간 초과: 한컴오피스/워드에서 '접근 허용' 또는 확인 팝업이 떠 있는지 확인해 주세요.")
+        if proc.returncode != 0 or not os.path.exists(abs_dst) or os.path.getsize(abs_dst) == 0:
+            if os.path.exists(abs_dst):
+                try:
+                    os.remove(abs_dst)
+                except OSError:
+                    pass
+            raise RuntimeError(f"{ext} → PDF 변환 실패: {proc.stderr.strip() or '변환된 파일이 비어 있습니다.'}")
+        return abs_dst
         
     def check_thesis(self, file_path):
         filename = os.path.basename(file_path)
@@ -106,9 +172,16 @@ $items | ConvertTo-Json -Compress
             "상세_반려사유": [],
             "학생_안내문구": ""
         }
-        
+
+        converted_pdf = None
         try:
-            with pdfplumber.open(file_path) as pdf:
+            ext = os.path.splitext(file_path)[1].lower()
+            target_pdf = file_path
+            if ext in (".doc", ".docx", ".hwp", ".hwpx"):
+                converted_pdf = self._convert_to_pdf(file_path)
+                target_pdf = converted_pdf
+
+            with pdfplumber.open(target_pdf) as pdf:
                 total_pages = len(pdf.pages)
                 pages_text = []
                 pages_footer = []
@@ -117,7 +190,7 @@ $items | ConvertTo-Json -Compress
                     text = page.extract_text() or ""
                     # 서두부(1~10p)에 텍스트가 없고 이미지로만 된 페이지(인준서 스캔본 등)는 OCR 수행
                     if idx < 10 and len(text.strip()) < 20 and len(page.images) > 0:
-                        ocr_text = self._ocr_page_with_windows(file_path, idx)
+                        ocr_text = self._ocr_page_with_windows(target_pdf, idx)
                         if ocr_text:
                             text = ocr_text
                     pages_text.append((idx + 1, text))
@@ -188,6 +261,12 @@ $items | ConvertTo-Json -Compress
         except Exception as e:
             result["검수결과"] = "검사오류"
             result["상세_반려사유"].append(f"파일 판독 에러: {str(e)}")
+        finally:
+            if converted_pdf and os.path.exists(converted_pdf):
+                try:
+                    os.remove(converted_pdf)
+                except OSError:
+                    pass
 
         # 최종 판정 및 안내문구 합성
         if result["상세_반려사유"]:
@@ -206,7 +285,7 @@ $items | ConvertTo-Json -Compress
             print(f"디렉토리를 찾을 수 없습니다: {self.target_dir}")
             return
 
-        files = [f for f in os.listdir(self.target_dir) if f.lower().endswith(".pdf")]
+        files = [f for f in os.listdir(self.target_dir) if f.lower().endswith(SUPPORTED_EXTENSIONS)]
         print(f"총 {len(files)}개의 논문 파일 검수를 시작합니다...")
 
         for f in files:
