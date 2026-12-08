@@ -153,7 +153,6 @@ with st.expander("ℹ️ 2026-2학기 주요 검수 기준 안내"):
 # 사이드바 설정 영역
 with st.sidebar:
     st.header("⚙️ 검수 설정")
-    graduate_type = st.radio("대학원 구분", ["일반(전문)대학원", "특수대학원"])
 
     if "drive_folder_id" not in st.session_state:
         st.session_state.drive_folder_id = DEFAULT_FOLDER_ID
@@ -249,7 +248,7 @@ with tab1:
         
         # 엑셀 다운로드 버튼 배치
         st.subheader("📥 최종 검수 리포트 출력")
-        validator.run_batch_and_export() # 엑셀 파일 생성
+        validator.export_excel(results)  # 위에서 검수한 결과로 엑셀 생성 (재검수 없음)
         with open("검수결과_리포트.xlsx", "rb") as f:
             st.download_button(
                 label="🟢 검수결과 리포트 Excel 다운로드",
